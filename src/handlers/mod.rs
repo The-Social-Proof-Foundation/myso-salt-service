@@ -619,20 +619,26 @@ fn bearer_session_token(headers: &HeaderMap) -> Result<String, (StatusCode, Stri
         .ok_or((StatusCode::UNAUTHORIZED, "Bearer token required".to_string()))
 }
 
-async fn authenticated_subject(
+async fn authenticated_claims(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<String, (StatusCode, String)> {
+) -> Result<session_token::SessionClaims, (StatusCode, String)> {
     let token = bearer_session_token(headers)?;
     let key = state.config.jwt_signing_key.as_deref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         "Session signing unavailable".to_string(),
     ))?;
-    let claims = session_token::verify_access_token(&token, key).map_err(|e| {
+    session_token::verify_access_token(&token, key).map_err(|e| {
         error!("Vault session verification failed: {}", e);
         (StatusCode::UNAUTHORIZED, "Invalid session".to_string())
-    })?;
-    Ok(claims.sub)
+    })
+}
+
+async fn authenticated_subject(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, String)> {
+    Ok(authenticated_claims(state, headers).await?.sub)
 }
 
 fn bounded(value: &str, label: &str) -> Result<(), (StatusCode, String)> {
@@ -850,7 +856,8 @@ pub async fn put_wallet_vault(
     headers: HeaderMap,
     Json(request): Json<PutWalletVaultRequest>,
 ) -> Result<Json<WalletVaultResponse>, (StatusCode, String)> {
-    let subject = authenticated_subject(&state, &headers).await?;
+    let claims = authenticated_claims(&state, &headers).await?;
+    let subject = claims.sub.clone();
     if request.version != 1 {
         return Err((StatusCode::BAD_REQUEST, "Unsupported vault version".to_string()));
     }
@@ -861,7 +868,6 @@ pub async fn put_wallet_vault(
         ("vault", request.vault.as_str()),
         ("recoveryWrappedWek", request.recovery_wrapped_wek.as_str()),
         ("recoveryKdfSalt", request.recovery_kdf_salt.as_str()),
-        ("signature", request.signature.as_str()),
         ("nonce", request.nonce.as_str()),
     ] {
         if value.trim().is_empty() {
@@ -889,11 +895,22 @@ pub async fn put_wallet_vault(
         &vault_hash,
         &request.nonce,
     );
-    wallet_signature::verify_wallet_signature(&request.address, &message, &request.signature)
-        .map_err(|e| {
-            error!("Vault proof of possession failed: {}", e);
-            (StatusCode::UNAUTHORIZED, "Invalid vault signature".to_string())
-        })?;
+    if request.session_bound {
+        let session_address = claims.wallet_address.unwrap_or_default().trim().to_lowercase();
+        let requested = request.address.trim().to_lowercase();
+        if session_address.is_empty() || session_address != requested {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Invalid vault signature".to_string(),
+            ));
+        }
+    } else {
+        wallet_signature::verify_wallet_signature(&request.address, &message, &request.signature)
+            .map_err(|e| {
+                error!("Vault proof of possession failed: {}", e);
+                (StatusCode::UNAUTHORIZED, "Invalid vault signature".to_string())
+            })?;
+    }
 
     let consumed = state
         .store

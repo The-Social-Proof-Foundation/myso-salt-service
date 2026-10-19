@@ -218,7 +218,11 @@ pub struct PutWalletVaultRequest {
     pub recovery_kdf_salt: String,
     pub vault: String,
     pub nonce: String,
+    #[serde(default)]
     pub signature: String,
+    /// Social sign-in has no Ed25519 key. The session's wallet address is the possession proof.
+    #[serde(default)]
+    pub session_bound: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
