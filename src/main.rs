@@ -215,11 +215,161 @@ fn build_router(state: AppState, allowed_origins: &[String]) -> Router {
 }
 
 async fn run_migrations(store: &SaltStore) -> Result<()> {
-    sqlx::migrate!("./migrations")
+    let mut migrator = sqlx::migrate!("./migrations");
+    // 002 and 003 are not in the source. A database that already recorded them
+    // should still boot.
+    migrator.set_ignore_missing(true);
+    adopt_existing_schema(store.pool(), &migrator).await?;
+    migrator
         .run(store.pool())
         .await
         .context("Failed to run migrations")?;
     Ok(())
+}
+
+/// The Railway database already has tables from before these versions were
+/// recorded in `_sqlx_migrations`. Re-running `CREATE TABLE` crashes startup.
+/// When the objects a migration creates are already there, record that version
+/// with the checksum of the current file so sqlx skips it and still applies
+/// anything that is actually missing.
+async fn adopt_existing_schema(
+    pool: &sqlx::PgPool,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<()> {
+    if !relation_exists(pool, "rate_limit_entries").await? {
+        return Ok(());
+    }
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+            version BIGINT PRIMARY KEY,
+            description TEXT NOT NULL,
+            installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),
+            success BOOLEAN NOT NULL,
+            checksum BYTEA NOT NULL,
+            execution_time BIGINT NOT NULL
+        )
+        "#,
+    )
+    .execute(pool)
+    .await
+    .context("Failed to ensure migration table")?;
+
+    for migration in migrator.iter() {
+        if !schema_matches_migration(pool, migration.version).await? {
+            continue;
+        }
+
+        match migration.version {
+            1 => {
+                sqlx::query(
+                    "CREATE INDEX IF NOT EXISTS idx_rate_limit_identifier ON rate_limit_entries (identifier, window_start)",
+                )
+                .execute(pool)
+                .await
+                .context("Failed to ensure rate limit index")?;
+            }
+            4 => {
+                sqlx::query(
+                    "CREATE INDEX IF NOT EXISTS idx_refresh_token_hash ON refresh_sessions (refresh_token_hash)",
+                )
+                .execute(pool)
+                .await
+                .context("Failed to ensure refresh token index")?;
+                sqlx::query(
+                    "CREATE INDEX IF NOT EXISTS idx_refresh_expires ON refresh_sessions (expires_at)",
+                )
+                .execute(pool)
+                .await
+                .context("Failed to ensure refresh expiry index")?;
+                sqlx::query(
+                    "CREATE INDEX IF NOT EXISTS idx_revoked_user ON revoked_refresh_tokens (user_identifier)",
+                )
+                .execute(pool)
+                .await
+                .context("Failed to ensure revoked-token index")?;
+            }
+            5 => {
+                sqlx::query(
+                    "CREATE INDEX IF NOT EXISTS idx_refresh_user_identifier ON refresh_sessions (user_identifier)",
+                )
+                .execute(pool)
+                .await
+                .context("Failed to ensure refresh user index")?;
+            }
+            _ => {}
+        }
+
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+            VALUES ($1, $2, TRUE, $3, 0)
+            ON CONFLICT (version) DO NOTHING
+            "#,
+        )
+        .bind(migration.version)
+        .bind(migration.description.as_ref())
+        .bind(migration.checksum.as_ref())
+        .execute(pool)
+        .await
+        .with_context(|| format!("Failed to record existing migration {}", migration.version))?;
+
+        if inserted.rows_affected() > 0 {
+            info!(
+                version = migration.version,
+                "Recorded already-applied schema so startup does not recreate it"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+async fn schema_matches_migration(pool: &sqlx::PgPool, version: i64) -> Result<bool> {
+    let present = match version {
+        1 => relation_exists(pool, "rate_limit_entries").await?,
+        4 => {
+            relation_exists(pool, "refresh_sessions").await?
+                && relation_exists(pool, "revoked_refresh_tokens").await?
+        }
+        5 => column_exists(pool, "refresh_sessions", "wallet_address").await?,
+        6 => {
+            relation_exists(pool, "wallet_vaults").await?
+                && relation_exists(pool, "wallet_vault_challenges").await?
+        }
+        _ => false,
+    };
+    Ok(present)
+}
+
+async fn relation_exists(pool: &sqlx::PgPool, name: &str) -> Result<bool> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(format!("public.{name}"))
+        .fetch_one(pool)
+        .await
+        .with_context(|| format!("Failed to check for relation {name}"))?;
+    Ok(exists)
+}
+
+async fn column_exists(pool: &sqlx::PgPool, table: &str, column: &str) -> Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND table_name = $1
+              AND column_name = $2
+        )
+        "#,
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_one(pool)
+    .await
+    .with_context(|| format!("Failed to check for column {table}.{column}"))?;
+    Ok(exists)
 }
 
 async fn cleanup_task(store: SaltStore) {
