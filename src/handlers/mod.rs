@@ -884,6 +884,9 @@ pub async fn put_wallet_vault(
     if let Some(value) = request.prf_wrapped_wek.as_deref() {
         bounded(value, "prfWrappedWek")?;
     }
+    if let Some(value) = request.passkey_rp_id.as_deref() {
+        bounded(value, "passkeyRpId")?;
+    }
 
     let vault_hash = {
         use sha2::{Digest, Sha256};
@@ -935,6 +938,7 @@ pub async fn put_wallet_vault(
         credential_id: request.credential_id,
         prf_salt: request.prf_salt,
         prf_wrapped_wek: request.prf_wrapped_wek,
+        passkey_rp_id: request.passkey_rp_id,
         recovery_wrapped_wek: request.recovery_wrapped_wek,
         recovery_kdf_salt: request.recovery_kdf_salt,
         vault: request.vault,
@@ -963,6 +967,7 @@ fn vault_response(record: WalletVaultRecord) -> WalletVaultResponse {
         credential_id: record.credential_id,
         prf_salt: record.prf_salt,
         prf_wrapped_wek: record.prf_wrapped_wek,
+        passkey_rp_id: record.passkey_rp_id,
         recovery_wrapped_wek: record.recovery_wrapped_wek,
         recovery_kdf_salt: record.recovery_kdf_salt,
         vault: record.vault,

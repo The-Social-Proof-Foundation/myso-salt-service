@@ -324,7 +324,7 @@ impl SaltStore {
         sqlx::query_as::<_, crate::models::WalletVaultRecord>(
             r#"
             SELECT user_identifier, address, version, credential_id, prf_salt, prf_wrapped_wek,
-                   recovery_wrapped_wek, recovery_kdf_salt, vault, vault_hash, updated_at
+                   passkey_rp_id, recovery_wrapped_wek, recovery_kdf_salt, vault, vault_hash, updated_at
             FROM wallet_vaults
             WHERE user_identifier = $1
             "#,
@@ -342,7 +342,7 @@ impl SaltStore {
         sqlx::query_as::<_, crate::models::WalletVaultRecord>(
             r#"
             SELECT user_identifier, address, version, credential_id, prf_salt, prf_wrapped_wek,
-                   recovery_wrapped_wek, recovery_kdf_salt, vault, vault_hash, updated_at
+                   passkey_rp_id, recovery_wrapped_wek, recovery_kdf_salt, vault, vault_hash, updated_at
             FROM wallet_vaults
             WHERE credential_id = $1
             "#,
@@ -358,15 +358,16 @@ impl SaltStore {
             r#"
             INSERT INTO wallet_vaults (
                 user_identifier, address, version, credential_id, prf_salt, prf_wrapped_wek,
-                recovery_wrapped_wek, recovery_kdf_salt, vault, vault_hash, updated_at
+                passkey_rp_id, recovery_wrapped_wek, recovery_kdf_salt, vault, vault_hash, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
             ON CONFLICT (user_identifier) DO UPDATE SET
                 address = EXCLUDED.address,
                 version = EXCLUDED.version,
                 credential_id = EXCLUDED.credential_id,
                 prf_salt = EXCLUDED.prf_salt,
                 prf_wrapped_wek = EXCLUDED.prf_wrapped_wek,
+                passkey_rp_id = EXCLUDED.passkey_rp_id,
                 recovery_wrapped_wek = EXCLUDED.recovery_wrapped_wek,
                 recovery_kdf_salt = EXCLUDED.recovery_kdf_salt,
                 vault = EXCLUDED.vault,
@@ -380,6 +381,7 @@ impl SaltStore {
         .bind(&record.credential_id)
         .bind(&record.prf_salt)
         .bind(&record.prf_wrapped_wek)
+        .bind(&record.passkey_rp_id)
         .bind(&record.recovery_wrapped_wek)
         .bind(&record.recovery_kdf_salt)
         .bind(&record.vault)
