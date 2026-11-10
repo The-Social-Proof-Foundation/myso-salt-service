@@ -6,6 +6,11 @@ use uuid::Uuid;
 
 use crate::models::RefreshSession;
 
+/// Days of inactivity before a refresh session expires (each rotation resets the clock).
+pub const REFRESH_IDLE_DAYS: f64 = 30.0;
+/// Hard ceiling on a refresh session family, measured from the original sign-in.
+pub const REFRESH_ABSOLUTE_DAYS: f64 = 365.0;
+
 #[derive(Clone)]
 pub struct SaltStore {
     pool: PgPool,
@@ -143,8 +148,10 @@ impl SaltStore {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Atomically consume an active refresh token, record it as revoked, and
-    /// replace it with a rotated token that keeps the original absolute expiry.
+    /// Atomically consume an active refresh token, record it as revoked, and replace it with a
+    /// rotated token. Expiry slides: each rotation grants another `REFRESH_IDLE_DAYS`, capped at
+    /// `REFRESH_ABSOLUTE_DAYS` after the original sign-in (`created_at` carries across rotations).
+    /// A fixed expiry logged out every active user on day 30 even while they used the app daily.
     pub async fn rotate_refresh_session(
         &self,
         old_refresh_token_hash: &str,
@@ -190,8 +197,11 @@ impl SaltStore {
         sqlx::query(
             r#"
             INSERT INTO refresh_sessions
-                (user_identifier, wallet_address, provider, client_id, refresh_token_hash, expires_at)
-            VALUES ($1, $2, $3, $4, $5, $6)
+                (user_identifier, wallet_address, provider, client_id, refresh_token_hash,
+                 expires_at, created_at)
+            VALUES ($1, $2, $3, $4, $5,
+                    LEAST(NOW() + INTERVAL '1 day' * $6::float, $7 + INTERVAL '1 day' * $8::float),
+                    $7)
             "#,
         )
         .bind(&session.user_identifier)
@@ -199,7 +209,9 @@ impl SaltStore {
         .bind(&session.provider)
         .bind(&session.client_id)
         .bind(new_refresh_token_hash)
-        .bind(session.expires_at)
+        .bind(REFRESH_IDLE_DAYS)
+        .bind(session.created_at)
+        .bind(REFRESH_ABSOLUTE_DAYS)
         .execute(&mut *tx)
         .await
         .context("Failed to store rotated refresh session")?;

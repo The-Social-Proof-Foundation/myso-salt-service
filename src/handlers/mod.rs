@@ -26,6 +26,33 @@ use crate::{
     state::AppState,
 };
 
+/// Refresh requests allowed per refresh token per minute (a token is single-use; this only bounds retries).
+const REFRESH_PER_TOKEN_PER_MINUTE: i32 = 5;
+/// Refresh requests allowed per client IP per minute. Carrier NAT puts many phones on one IP.
+const REFRESH_PER_IP_PER_MINUTE: i32 = 120;
+
+/// The caller's IP. Railway's edge proxy is the TCP peer, so `addr` alone puts every user in one
+/// rate-limit bucket. Prefer the proxy-set `X-Real-IP`, then the last `X-Forwarded-For` hop (the one
+/// the proxy appended; earlier hops are client-controlled), then the socket peer.
+pub(crate) fn client_ip(headers: &HeaderMap, addr: &SocketAddr) -> String {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(real) = header("x-real-ip") {
+        return real.to_string();
+    }
+    if let Some(forwarded) = header("x-forwarded-for") {
+        if let Some(last) = forwarded.rsplit(',').map(str::trim).find(|v| !v.is_empty()) {
+            return last.to_string();
+        }
+    }
+    addr.ip().to_string()
+}
+
 /// Resolve provider from request or infer from client_id.
 fn resolve_provider(request: &AuthCallbackRequest, config: &crate::config::Config) -> Result<String, String> {
     if let Some(ref p) = request.provider {
@@ -120,9 +147,10 @@ pub async fn health_check(
 pub async fn auth_provider_callback(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(request): Json<AuthCallbackRequest>,
 ) -> Result<Json<AuthCallbackResponse>, (StatusCode, String)> {
-    let ip_address = addr.ip().to_string();
+    let ip_address = client_ip(&headers, &addr);
     let rate_limit_ok = state
         .store
         .check_rate_limit(&ip_address, 1, state.config.rate_limit_per_minute)
@@ -359,9 +387,10 @@ pub async fn auth_provider_callback(
 pub async fn auth_wallet_callback(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(request): Json<WalletAuthRequest>,
 ) -> Result<Json<AuthCallbackResponse>, (StatusCode, String)> {
-    let ip_address = addr.ip().to_string();
+    let ip_address = client_ip(&headers, &addr);
     let rate_limit_ok = state
         .store
         .check_rate_limit(&ip_address, 1, state.config.rate_limit_per_minute)
@@ -468,25 +497,31 @@ pub async fn auth_wallet_callback(
 pub async fn auth_refresh(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(request): Json<RefreshRequest>,
 ) -> Result<Json<RefreshResponse>, (StatusCode, String)> {
     if request.refresh_token.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "refresh_token is required".to_string()));
     }
-    let ip_address = addr.ip().to_string();
-    let allowed = state
-        .store
-        .check_rate_limit(&format!("refresh:{ip_address}"), 1, 10)
-        .await
-        .map_err(|e| {
-            error!("Refresh rate limit check failed: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".to_string())
-        })?;
-    if !allowed {
-        return Err((StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded".to_string()));
+    let old_hash = session_token::hash_refresh_token(&request.refresh_token);
+    let ip_address = client_ip(&headers, &addr);
+    for (key, max) in [
+        (format!("refresh-token:{old_hash}"), REFRESH_PER_TOKEN_PER_MINUTE),
+        (format!("refresh:{ip_address}"), REFRESH_PER_IP_PER_MINUTE),
+    ] {
+        let allowed = state
+            .store
+            .check_rate_limit(&key, 1, max)
+            .await
+            .map_err(|e| {
+                error!("Refresh rate limit check failed: {}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".to_string())
+            })?;
+        if !allowed {
+            return Err((StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded".to_string()));
+        }
     }
 
-    let old_hash = session_token::hash_refresh_token(&request.refresh_token);
     if let Some(user_identifier) = state
         .store
         .revoked_refresh_owner(&old_hash)
@@ -771,6 +806,7 @@ pub struct PasskeyVaultQuery {
 pub async fn get_wallet_vault_by_passkey(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(query): Query<PasskeyVaultQuery>,
 ) -> Result<Json<PasskeyVaultResponse>, (StatusCode, String)> {
     let credential_id = query.credential_id.trim();
@@ -783,7 +819,7 @@ pub async fn get_wallet_vault_by_passkey(
     }
     let ip_allowed = state
         .store
-        .check_rate_limit(&format!("passkey-vault-ip:{}", addr.ip()), 1, 5)
+        .check_rate_limit(&format!("passkey-vault-ip:{}", client_ip(&headers, &addr)), 1, 5)
         .await
         .map_err(|e| {
             error!("Passkey vault rate limit check failed: {}", e);
@@ -972,5 +1008,28 @@ fn vault_response(record: WalletVaultRecord) -> WalletVaultResponse {
         recovery_kdf_salt: record.recovery_kdf_salt,
         vault: record.vault,
         vault_hash: record.vault_hash,
+    }
+}
+
+#[cfg(test)]
+mod client_ip_tests {
+    use super::client_ip;
+    use axum::http::{HeaderMap, HeaderValue};
+    use std::net::SocketAddr;
+
+    fn peer() -> SocketAddr {
+        "10.0.0.1:443".parse().unwrap()
+    }
+
+    #[test]
+    fn prefers_x_real_ip_then_last_forwarded_hop_then_peer() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(client_ip(&headers, &peer()), "10.0.0.1");
+
+        headers.insert("x-forwarded-for", HeaderValue::from_static("6.6.6.6, 203.0.113.7"));
+        assert_eq!(client_ip(&headers, &peer()), "203.0.113.7", "spoofable first hop ignored");
+
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.2"));
+        assert_eq!(client_ip(&headers, &peer()), "198.51.100.2");
     }
 }
