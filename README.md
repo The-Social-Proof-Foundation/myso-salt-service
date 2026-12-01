@@ -177,9 +177,32 @@ user }`. Reuse of a revoked refresh token revokes the remaining session family.
 Revokes the supplied `{ refresh_token }`. The endpoint is idempotent so clients can always clear
 local credentials after the request.
 
+### Accounts
+
+One account per person, one address. A Google/Apple account is the 1-of-2 multisig
+{zkLogin member (index 0), phrase Ed25519 member (index 1)}, weights 1, threshold 1; a phrase
+account is the phrase key's own Ed25519 address. Signatures below are Ed25519 SimpleSignatures
+(base64 `00 || sig || pk`) by the phrase key over the UTF-8 message.
+
+- `POST /account/challenge` → `{ nonce, expiresIn }`. Single use, 5 minutes.
+- `POST /account` (Google/Apple session) `{ addressSeed, phrasePublicKey, signature, nonce }`, signed
+  message `mysocial/account/v1\n<iss>\n<sub>\n<phrase pubkey hex>\n<nonce>`. Builds the multisig
+  address, stores it keyed on `(iss, sub)` and binds it to the session; returns the account and a
+  new `session_access_token` carrying the address. 409 if the sign-in or key already has one.
+- `POST /account/phrase` (no session) `{ phrasePublicKey, signature, nonce, clientId }`, message
+  `mysocial/account-phrase/v1\n<phrase pubkey hex>\n<nonce>`. Creates a phrase account; returns a session.
+- `GET /account` (session) → `{ address, kind, members: { zkLogin?: { iss, addressSeed }, phrasePublicKey } }`; 404 when none.
+- `POST /account/lookup` (no session) `{ phrasePublicKey, signature, nonce, clientId }`, message
+  `mysocial/account-lookup/v1\n<phrase pubkey hex>\n<nonce>`. Signs in to the account the key belongs to.
+
+The two unauthenticated endpoints are rate-limited per IP and per key, and log every session they
+issue. Only Google and Apple sessions can create social accounts.
+
 ### GET /wallet-vault and PUT /wallet-vault
 
-Reads and writes the opaque vault for the authenticated subject. The body is ciphertext. Possession of the wallet is proved to the service before a write; the service does not decrypt the vault.
+Reads and writes the opaque vault for the authenticated subject. The body is ciphertext. A write
+needs the session's account to exist: the vault address must be the account address and the
+possession proof must be signed by the account's phrase key. The service does not decrypt the vault.
 
 ### GET /health
 Health check endpoint.

@@ -220,11 +220,8 @@ pub struct PutWalletVaultRequest {
     pub recovery_kdf_salt: String,
     pub vault: String,
     pub nonce: String,
-    #[serde(default)]
+    /// Ed25519 SimpleSignature by the account's phrase key over the vault possession message.
     pub signature: String,
-    /// Social sign-in has no Ed25519 key. The session's wallet address is the possession proof.
-    #[serde(default)]
-    pub session_bound: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -319,4 +316,108 @@ impl OAuthProviderConfig {
             userinfo_endpoint: None,
         }
     }
+}
+
+/// An `accounts` row.
+#[derive(Debug, Clone, FromRow)]
+pub struct AccountRecord {
+    pub id: Uuid,
+    pub kind: String,
+    pub user_identifier: String,
+    pub zklogin_iss: Option<String>,
+    pub zklogin_sub: Option<String>,
+    pub zklogin_address_seed: Option<String>,
+    pub address: String,
+    pub phrase_public_key: Vec<u8>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountZkLoginMember {
+    pub iss: String,
+    pub address_seed: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountMembers {
+    /// zkLogin member (social accounts only), always member 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zk_login: Option<AccountZkLoginMember>,
+    /// Hex Ed25519 phrase key (member 1 of a social account).
+    pub phrase_public_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountResponse {
+    pub address: String,
+    /// `social` or `phrase`.
+    pub kind: String,
+    pub members: AccountMembers,
+}
+
+impl From<&AccountRecord> for AccountResponse {
+    fn from(record: &AccountRecord) -> Self {
+        let zk_login = match (&record.zklogin_iss, &record.zklogin_address_seed) {
+            (Some(iss), Some(address_seed)) => Some(AccountZkLoginMember {
+                iss: iss.clone(),
+                address_seed: address_seed.clone(),
+            }),
+            _ => None,
+        };
+        Self {
+            address: record.address.clone(),
+            kind: record.kind.clone(),
+            members: AccountMembers {
+                zk_login,
+                phrase_public_key: hex::encode(&record.phrase_public_key),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountChallengeResponse {
+    pub nonce: String,
+    pub expires_in: u64,
+}
+
+/// `POST /account` (OAuth session): create the social account for the session's (iss, sub).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSocialAccountRequest {
+    /// Decimal zkLogin address seed for this (iss, sub, aud, salt).
+    pub address_seed: String,
+    /// Hex 32-byte Ed25519 phrase key.
+    pub phrase_public_key: String,
+    /// Ed25519 SimpleSignature (base64) by the phrase key over the account message.
+    pub signature: String,
+    pub nonce: String,
+}
+
+/// `POST /account/phrase` and `POST /account/lookup` (no session).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhraseKeyRequest {
+    pub phrase_public_key: String,
+    pub signature: String,
+    pub nonce: String,
+    pub client_id: String,
+}
+
+/// An account plus a session for it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSessionResponse {
+    #[serde(flatten)]
+    pub account: AccountResponse,
+    #[serde(rename = "session_access_token")]
+    pub session_access_token: String,
+    #[serde(rename = "refresh_token", skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(rename = "expires_in")]
+    pub expires_in: u64,
 }

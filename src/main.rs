@@ -179,8 +179,13 @@ fn build_router(state: AppState, allowed_origins: &[String]) -> Router {
                 .put(myso_salt_service::handlers::put_zklogin_salt),
         )
         .route(
-            "/zklogin-address",
-            post(myso_salt_service::handlers::post_zklogin_address),
+            "/account/challenge",
+            post(myso_salt_service::handlers::account::account_challenge),
+        )
+        .route(
+            "/account",
+            get(myso_salt_service::handlers::account::get_account)
+                .post(myso_salt_service::handlers::account::create_social_account),
         )
         .route(
             "/.well-known/jwks.json",
@@ -204,6 +209,14 @@ fn build_router(state: AppState, allowed_origins: &[String]) -> Router {
             .route(
                 "/auth/wallet/callback",
                 post(myso_salt_service::handlers::auth_wallet_callback),
+            )
+            .route(
+                "/account/phrase",
+                post(myso_salt_service::handlers::account::create_phrase_account),
+            )
+            .route(
+                "/account/lookup",
+                post(myso_salt_service::handlers::account::lookup_account),
             );
     }
 
@@ -338,6 +351,7 @@ async fn schema_matches_migration(pool: &sqlx::PgPool, version: i64) -> Result<b
             relation_exists(pool, "wallet_vaults").await?
                 && relation_exists(pool, "wallet_vault_challenges").await?
         }
+        10 => relation_exists(pool, "accounts").await?,
         _ => false,
     };
     Ok(present)

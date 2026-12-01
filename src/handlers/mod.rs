@@ -9,6 +9,8 @@ use hex;
 use chrono::Utc;
 use serde::Deserialize;
 
+pub mod account;
+
 use crate::{
     config::resolve_oauth_redirect_uri_for_token_exchange,
     auth::exchange,
@@ -19,6 +21,7 @@ use crate::{
         WalletVaultResponse, PasskeyVaultResponse, VaultChallengeResponse,
     },
     security::{
+        account as account_keys,
         jwt::JwtValidator,
         session_token,
         wallet_signature,
@@ -285,12 +288,13 @@ pub async fn auth_provider_callback(
         user_identifier, claims.iss, claims.sub
     );
 
+    // No account yet means the client creates one (`needsAccount`) before anything else.
     let registered_address = state
         .store
-        .get_wallet_vault(&user_identifier)
+        .get_account_by_user(&user_identifier)
         .await
         .map_err(|e| {
-            error!("Failed to load wallet vault: {}", e);
+            error!("Failed to load account: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Database error".to_string())
         })?
         .map(|record| record.address);
@@ -654,7 +658,7 @@ fn bearer_session_token(headers: &HeaderMap) -> Result<String, (StatusCode, Stri
         .ok_or((StatusCode::UNAUTHORIZED, "Bearer token required".to_string()))
 }
 
-async fn authenticated_claims(
+pub(crate) async fn authenticated_claims(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<session_token::SessionClaims, (StatusCode, String)> {
@@ -689,46 +693,6 @@ fn bounded(value: &str, label: &str) -> Result<(), (StatusCode, String)> {
 fn is_wallet_address(value: &str) -> bool {
     let rest = value.strip_prefix("0x").unwrap_or("");
     rest.len() == 64 && rest.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-#[derive(Deserialize)]
-pub struct PostZkLoginAddressRequest {
-    address: String,
-}
-
-pub async fn post_zklogin_address(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(request): Json<PostZkLoginAddressRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let subject = authenticated_subject(&state, &headers).await?;
-    let Some((salt, iss, aud)) = state.store.get_zklogin_salt(&subject).await.map_err(|e| {
-        error!("Failed to load zkLogin salt for address bind: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, "Database error".to_string())
-    })?
-    else {
-        return Err((StatusCode::NOT_FOUND, "No zkLogin salt".to_string()));
-    };
-    let prefix = format!("{iss}:");
-    if salt.is_empty() || aud.is_empty() || !subject.starts_with(&prefix) || subject.len() == prefix.len() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Session does not match this zkLogin account".to_string(),
-        ));
-    }
-    let address = request.address.trim().to_lowercase();
-    if !is_wallet_address(&address) {
-        return Err((StatusCode::BAD_REQUEST, "address must be a chain address".to_string()));
-    }
-    state
-        .store
-        .set_refresh_wallet_address(&subject, &address)
-        .await
-        .map_err(|e| {
-            error!("Failed to attach zkLogin address: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Session update failed".to_string())
-        })?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -892,8 +856,7 @@ pub async fn put_wallet_vault(
     headers: HeaderMap,
     Json(request): Json<PutWalletVaultRequest>,
 ) -> Result<Json<WalletVaultResponse>, (StatusCode, String)> {
-    let claims = authenticated_claims(&state, &headers).await?;
-    let subject = claims.sub.clone();
+    let subject = authenticated_subject(&state, &headers).await?;
     if request.version != 1 {
         return Err((StatusCode::BAD_REQUEST, "Unsupported vault version".to_string()));
     }
@@ -928,29 +891,37 @@ pub async fn put_wallet_vault(
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(request.vault.as_bytes()))
     };
+    // The vault always belongs to the session's account and is signed by its phrase member.
+    let account = state
+        .store
+        .get_account_by_user(&subject)
+        .await
+        .map_err(|e| {
+            error!("Failed to load account for vault write: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Database error".to_string())
+        })?
+        .ok_or((StatusCode::CONFLICT, "Create the account before its vault".to_string()))?;
+    if !account.address.eq_ignore_ascii_case(request.address.trim()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Vault address must be the account address".to_string(),
+        ));
+    }
+    let phrase_key: [u8; 32] = account
+        .phrase_public_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Corrupt account key".to_string()))?;
     let message = session_token::vault_possession_message(
         &subject,
         &request.address,
         &vault_hash,
         &request.nonce,
     );
-    if request.session_bound {
-        let session_address = claims.wallet_address.unwrap_or_default().trim().to_lowercase();
-        let requested = request.address.trim().to_lowercase();
-        if session_address.is_empty() || session_address != requested {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                "Invalid vault signature".to_string(),
-            ));
-        }
-    } else {
-        wallet_signature::verify_wallet_signature(&request.address, &message, &request.signature)
-            .map_err(|e| {
-                error!("Vault proof of possession failed: {}", e);
-                (StatusCode::UNAUTHORIZED, "Invalid vault signature".to_string())
-            })?;
-    }
-
+    account_keys::verify_phrase_signature(&phrase_key, &message, &request.signature).map_err(|e| {
+        error!("Vault proof of possession failed: {}", e);
+        (StatusCode::UNAUTHORIZED, "Invalid vault signature".to_string())
+    })?;
     let consumed = state
         .store
         .consume_vault_challenge(&request.nonce, &subject)
@@ -985,14 +956,6 @@ pub async fn put_wallet_vault(
         error!("Failed to store wallet vault: {}", e);
         (StatusCode::INTERNAL_SERVER_ERROR, "Vault storage failed".to_string())
     })?;
-    state
-        .store
-        .set_refresh_wallet_address(&subject, &address)
-        .await
-        .map_err(|e| {
-            error!("Failed to update session wallet address: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Session update failed".to_string())
-        })?;
     Ok(Json(vault_response(record)))
 }
 

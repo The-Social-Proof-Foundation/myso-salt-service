@@ -450,6 +450,68 @@ impl SaltStore {
         .context("Failed to store zkLogin salt")?;
         Ok(result.rows_affected() == 1)
     }
+
+    /// Inserts an account. Returns false when the user, (iss, sub), address or phrase key exists.
+    pub async fn insert_account(&self, record: &crate::models::AccountRecord) -> Result<bool> {
+        let result = sqlx::query(
+            r#"
+            INSERT INTO accounts (
+                id, kind, user_identifier, zklogin_iss, zklogin_sub, zklogin_address_seed,
+                address, phrase_public_key
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT DO NOTHING
+            "#,
+        )
+        .bind(record.id)
+        .bind(&record.kind)
+        .bind(&record.user_identifier)
+        .bind(&record.zklogin_iss)
+        .bind(&record.zklogin_sub)
+        .bind(&record.zklogin_address_seed)
+        .bind(&record.address)
+        .bind(&record.phrase_public_key)
+        .execute(&self.pool)
+        .await
+        .context("Failed to store account")?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn get_account_by_user(
+        &self,
+        user_identifier: &str,
+    ) -> Result<Option<crate::models::AccountRecord>> {
+        sqlx::query_as::<_, crate::models::AccountRecord>(
+            r#"
+            SELECT id, kind, user_identifier, zklogin_iss, zklogin_sub, zklogin_address_seed,
+                   address, phrase_public_key, created_at
+            FROM accounts
+            WHERE user_identifier = $1
+            "#,
+        )
+        .bind(user_identifier)
+        .fetch_optional(&self.pool)
+        .await
+        .context("Failed to load account")
+    }
+
+    pub async fn get_account_by_phrase_key(
+        &self,
+        phrase_public_key: &[u8],
+    ) -> Result<Option<crate::models::AccountRecord>> {
+        sqlx::query_as::<_, crate::models::AccountRecord>(
+            r#"
+            SELECT id, kind, user_identifier, zklogin_iss, zklogin_sub, zklogin_address_seed,
+                   address, phrase_public_key, created_at
+            FROM accounts
+            WHERE phrase_public_key = $1
+            "#,
+        )
+        .bind(phrase_public_key)
+        .fetch_optional(&self.pool)
+        .await
+        .context("Failed to load account by phrase key")
+    }
 }
 
 // Integration tests for DB live under `tests/` and require a live database.
