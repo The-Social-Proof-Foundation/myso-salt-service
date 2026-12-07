@@ -907,10 +907,7 @@ pub async fn put_wallet_vault(
             "Vault address must be the account address".to_string(),
         ));
     }
-    let phrase_key: [u8; 32] = account
-        .phrase_public_key
-        .as_slice()
-        .try_into()
+    let phrase_key = account_keys::PhraseKey::from_bytes(&account.phrase_public_key)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Corrupt account key".to_string()))?;
     let message = session_token::vault_possession_message(
         &subject,

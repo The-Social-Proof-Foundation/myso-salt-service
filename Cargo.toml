@@ -18,7 +18,8 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # Security & Crypto
 ed25519-dalek = { version = "2", features = ["rand_core"] }
-myso-sdk-types = { git = "https://github.com/the-social-proof-foundation/myso-rust-sdk", branch = "main", features = ["hash"] }
+myso-sdk-types = { git = "https://github.com/the-social-proof-foundation/myso-rust-sdk", rev = "a9f2bad0c39739e79a153d10234da2a2a86a1300", features = ["hash"] }
+myso-crypto = { git = "https://github.com/the-social-proof-foundation/myso-rust-sdk", rev = "a9f2bad0c39739e79a153d10234da2a2a86a1300", features = ["mldsa65"] }
 
 jsonwebtoken = "9"
 reqwest = { version = "0.11", features = ["json"] }
@@ -50,3 +51,7 @@ governor = "0.6"
 # Health checks
 axum-server-timing = "0.3" 
 hex = "0.4.3"
+
+[dev-dependencies]
+# Signs ML-DSA-65 test vectors (myso-crypto keys implement `RandomizedSigner`).
+signature = { version = "2.2", features = ["rand_core"] }

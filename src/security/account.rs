@@ -1,27 +1,87 @@
 //! Account addresses and the phrase-key signatures that register and look them up.
 //!
-//! A Google/Apple account is the 1-of-2 multisig {zkLogin member, phrase Ed25519 member}, weights
-//! 1, threshold 1, zkLogin first. Member order is part of the address; the TS and Swift SDKs build
+//! A Google/Apple account is the 1-of-2 multisig {zkLogin member, phrase member}, weights 1,
+//! threshold 1, zkLogin first. Member order is part of the address; the TS and Swift SDKs build
 //! the same address from the same inputs (shared vectors in the tests below).
 //!
-//! A phrase account's address is the phrase key's plain Ed25519 address.
+//! A phrase account's address is the phrase key's own address.
+//!
+//! The phrase key is ML-DSA-65, so accounts keep authorizing once the network requires
+//! post-quantum authorization.
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use myso_crypto::mldsa65::MlDsa65VerifyingKey;
+use myso_crypto::Verifier as _;
 use myso_sdk_types::{
-    Bn254FieldElement, Ed25519PublicKey, MultisigCommittee, MultisigMember,
+    Bn254FieldElement, MlDsa65PublicKey, MlDsa65Signature, MultisigCommittee, MultisigMember,
     MultisigMemberPublicKey, ZkLoginPublicIdentifier,
 };
 
-const ED25519_FLAG: u8 = 0x00;
+pub(crate) const MLDSA65_FLAG: u8 = 0x07;
+
+/// A phrase member key (ML-DSA-65).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhraseKey(Box<MlDsa65PublicKey>);
+
+impl PhraseKey {
+    /// Parse stored or submitted key bytes (1952 bytes, a valid ML-DSA-65 key).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != MlDsa65PublicKey::LENGTH {
+            bail!(
+                "phrasePublicKey must be {} bytes (ML-DSA-65), got {}",
+                MlDsa65PublicKey::LENGTH,
+                bytes.len()
+            );
+        }
+        let key = MlDsa65PublicKey::from_bytes(bytes).expect("length checked");
+        MlDsa65VerifyingKey::new(&key)
+            .map_err(|_| anyhow::anyhow!("phrasePublicKey is not an ML-DSA-65 key"))?;
+        Ok(Self(Box::new(key)))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_ref().as_ref()
+    }
+
+    /// Short stable id (rate-limit keys): the first 16 bytes of SHA-256(key), hex.
+    pub fn id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(&Sha256::digest(self.as_bytes())[..16])
+    }
+
+    fn multisig_member(&self) -> MultisigMemberPublicKey {
+        MultisigMemberPublicKey::MlDsa65(self.0.clone())
+    }
+
+    /// The key's own address (a phrase account).
+    pub fn address(&self) -> String {
+        self.0.derive_address().to_string()
+    }
+
+    /// Verify a SimpleSignature (`0x07 || sig || pk`) by this key over the raw UTF-8 `message`.
+    pub fn verify(&self, message: &str, signature_b64: &str) -> Result<()> {
+        let bytes = BASE64
+            .decode(signature_b64.trim())
+            .context("Invalid base64 in signature")?;
+        let (flag, rest) = bytes.split_first().context("signature is empty")?;
+        if *flag != MLDSA65_FLAG || rest.len() != MlDsa65Signature::LENGTH + MlDsa65PublicKey::LENGTH {
+            bail!("signature must be an ML-DSA-65 SimpleSignature");
+        }
+        if rest[MlDsa65Signature::LENGTH..] != *self.as_bytes() {
+            bail!("signature is not from the phrase key");
+        }
+        let signature =
+            MlDsa65Signature::from_bytes(&rest[..MlDsa65Signature::LENGTH]).expect("length checked");
+        MlDsa65VerifyingKey::new(&self.0)
+            .map_err(|_| anyhow::anyhow!("Invalid ML-DSA-65 public key"))?
+            .verify(message.as_bytes(), &signature)
+            .map_err(|_| anyhow::anyhow!("Signature verification failed"))
+    }
+}
 
 /// Address of the social account for a zkLogin identity and a phrase key.
-pub fn social_account_address(
-    iss: &str,
-    address_seed: &str,
-    phrase_public_key: &[u8; 32],
-) -> Result<String> {
+pub fn social_account_address(iss: &str, address_seed: &str, phrase_key: &PhraseKey) -> Result<String> {
     let seed = Bn254FieldElement::from_str_radix_10(address_seed.trim())
         .map_err(|_| anyhow::anyhow!("address seed must be a decimal field element"))?;
     let identifier = ZkLoginPublicIdentifier::new(normalize_iss(iss), seed)
@@ -29,21 +89,16 @@ pub fn social_account_address(
     let committee = MultisigCommittee::new(
         vec![
             MultisigMember::new(MultisigMemberPublicKey::ZkLogin(identifier), 1),
-            MultisigMember::new(
-                MultisigMemberPublicKey::Ed25519(Ed25519PublicKey::new(*phrase_public_key)),
-                1,
-            ),
+            MultisigMember::new(phrase_key.multisig_member(), 1),
         ],
         1,
     );
     Ok(committee.derive_address().to_string())
 }
 
-/// Address of a phrase account (the phrase key's own Ed25519 address).
-pub fn phrase_account_address(phrase_public_key: &[u8; 32]) -> String {
-    Ed25519PublicKey::new(*phrase_public_key)
-        .derive_address()
-        .to_string()
+/// Address of a phrase account (the phrase key's own address).
+pub fn phrase_account_address(phrase_key: &PhraseKey) -> String {
+    phrase_key.address()
 }
 
 /// zkLogin issuers are hashed with their `https://` prefix, as the SDKs do. Google ID tokens
@@ -57,66 +112,57 @@ pub fn normalize_iss(iss: &str) -> String {
     }
 }
 
-/// Parse a hex (optionally `0x`) 32-byte Ed25519 public key.
-pub fn parse_phrase_public_key(hex_key: &str) -> Result<[u8; 32]> {
+/// Parse a hex (optionally `0x`) ML-DSA-65 phrase public key.
+pub fn parse_phrase_public_key(hex_key: &str) -> Result<PhraseKey> {
     let trimmed = hex_key.trim();
     let bytes = hex::decode(trimmed.strip_prefix("0x").unwrap_or(trimmed))
         .context("phrasePublicKey must be hex")?;
-    let key: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("phrasePublicKey must be 32 bytes"))?;
-    VerifyingKey::from_bytes(&key).context("phrasePublicKey is not an Ed25519 key")?;
-    Ok(key)
+    PhraseKey::from_bytes(&bytes)
 }
 
-/// Verify `signature_b64` (Ed25519 SimpleSignature: `00 || sig(64) || pk(32)`) is `public_key`'s
-/// signature over the UTF-8 `message`.
-pub fn verify_phrase_signature(public_key: &[u8; 32], message: &str, signature_b64: &str) -> Result<()> {
-    let bytes = BASE64
-        .decode(signature_b64.trim())
-        .context("Invalid base64 in signature")?;
-    if bytes.len() != 97 || bytes[0] != ED25519_FLAG {
-        bail!("signature must be an Ed25519 SimpleSignature");
-    }
-    if bytes[65..] != public_key[..] {
-        bail!("signature is not from the phrase key");
-    }
-    let signature = Signature::from_bytes(
-        bytes[1..65]
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Invalid signature slice"))?,
-    );
-    VerifyingKey::from_bytes(public_key)
-        .context("Invalid Ed25519 public key")?
-        .verify(message.as_bytes(), &signature)
-        .context("Signature verification failed")
+/// Verify `signature_b64` (a SimpleSignature by the phrase key) over the UTF-8 `message`.
+pub fn verify_phrase_signature(phrase_key: &PhraseKey, message: &str, signature_b64: &str) -> Result<()> {
+    phrase_key.verify(message, signature_b64)
 }
 
 /// Signed by the phrase key to create a social account for the session's (iss, sub).
-pub fn social_account_message(iss: &str, sub: &str, phrase_public_key: &[u8; 32], nonce: &str) -> String {
+pub fn social_account_message(iss: &str, sub: &str, phrase_key: &PhraseKey, nonce: &str) -> String {
     format!(
         "mysocial/account/v1\n{}\n{}\n{}\n{}",
         iss.trim(),
         sub.trim(),
-        hex::encode(phrase_public_key),
+        hex::encode(phrase_key.as_bytes()),
         nonce.trim()
     )
 }
 
 /// Signed by the phrase key to create a phrase account.
-pub fn phrase_account_message(phrase_public_key: &[u8; 32], nonce: &str) -> String {
+pub fn phrase_account_message(phrase_key: &PhraseKey, nonce: &str) -> String {
     format!(
         "mysocial/account-phrase/v1\n{}\n{}",
-        hex::encode(phrase_public_key),
+        hex::encode(phrase_key.as_bytes()),
         nonce.trim()
     )
 }
 
 /// Signed by the phrase key to look up the account it is a member of.
-pub fn account_lookup_message(phrase_public_key: &[u8; 32], nonce: &str) -> String {
+pub fn account_lookup_message(phrase_key: &PhraseKey, nonce: &str) -> String {
     format!(
         "mysocial/account-lookup/v1\n{}\n{}",
-        hex::encode(phrase_public_key),
+        hex::encode(phrase_key.as_bytes()),
+        nonce.trim()
+    )
+}
+
+/// Backup methods that count as a verified, recoverable backup of the phrase key.
+pub const BACKUP_METHODS: [&str; 2] = ["passkey", "phrase"];
+
+/// Signed by the phrase key once onboarding has verified a backup of it.
+pub fn backup_verified_message(address: &str, method: &str, nonce: &str) -> String {
+    format!(
+        "mysocial/account-backup/v1\n{}\n{}\n{}",
+        address.trim().to_lowercase(),
+        method.trim(),
         nonce.trim()
     )
 }
@@ -144,41 +190,43 @@ pub fn is_social_issuer(iss: &str) -> bool {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use myso_crypto::mldsa65::MlDsa65PrivateKey;
+    use signature::RandomizedSigner;
 
-    // Shared with myso-ts-sdks `social-account-vectors.json`, the Swift kit and the relayer.
-    const PHRASE_PK: &str = "656bc488c55e1264da1112f803da8e0a8f3b9988a9fdaa0c6fde7f5caa811c35";
+    /// Shared with myso-ts-sdks, myso-core (myso-keys tests) and the Swift kit.
+    const VECTORS: &str = include_str!("testdata/pq-social-account-vectors.json");
 
-    fn vector_key() -> [u8; 32] {
-        parse_phrase_public_key(PHRASE_PK).unwrap()
+    fn vectors() -> serde_json::Value {
+        serde_json::from_str(VECTORS).unwrap()
+    }
+
+    fn vector_key() -> PhraseKey {
+        parse_phrase_public_key(vectors()["phrase"]["publicKeyHex"].as_str().unwrap()).unwrap()
+    }
+
+    fn other_key() -> PhraseKey {
+        PhraseKey::from_bytes(MlDsa65PrivateKey::new([5u8; 32]).public_key().as_ref()).unwrap()
     }
 
     #[test]
     fn social_addresses_match_shared_vectors() {
-        assert_eq!(
-            social_account_address(
-                "https://accounts.google.com",
-                "13322897930163218532266430409510394316985274769125667290600321564259466511711",
-                &vector_key(),
-            )
-            .unwrap(),
-            "0xb29a3a15f189ee65ac7d500827338e7191247762da96c9d8411f735c3fb8ebbc"
-        );
-        assert_eq!(
-            social_account_address("https://appleid.apple.com", "1", &vector_key()).unwrap(),
-            "0xb42e2bf9b8b1a4513f5994e741be0f322c113a809e564aac920c0ebd91310e73"
-        );
-        // Issuer without the scheme hashes like the SDKs (normalized).
-        assert_eq!(
-            social_account_address("appleid.apple.com", "1", &vector_key()).unwrap(),
-            "0xb42e2bf9b8b1a4513f5994e741be0f322c113a809e564aac920c0ebd91310e73"
-        );
+        let v = vectors();
+        for account in v["accounts"].as_array().unwrap() {
+            let iss = account["iss"].as_str().unwrap();
+            let seed = account["addressSeed"].as_str().unwrap();
+            let address = account["address"].as_str().unwrap();
+            assert_eq!(social_account_address(iss, seed, &vector_key()).unwrap(), address);
+            // Issuer without the scheme hashes like the SDKs (normalized).
+            let bare = iss.trim_start_matches("https://");
+            assert_eq!(social_account_address(bare, seed, &vector_key()).unwrap(), address);
+        }
     }
 
     #[test]
     fn phrase_address_matches_shared_vector() {
         assert_eq!(
             phrase_account_address(&vector_key()),
-            "0xf88207df089355ea71e04f6f6fb0b8c7ca7c21c8fc1c29562a75ac23db1186c3"
+            vectors()["phrase"]["address"].as_str().unwrap()
         );
     }
 
@@ -186,38 +234,72 @@ mod tests {
     fn rejects_bad_seeds_and_keys() {
         assert!(social_account_address("https://accounts.google.com", "x", &vector_key()).is_err());
         assert!(parse_phrase_public_key("00").is_err());
+        assert!(parse_phrase_public_key(&"11".repeat(1000)).is_err());
+        // Ed25519-sized (32-byte) keys are refused: phrase keys are ML-DSA-65.
+        assert!(parse_phrase_public_key(&"11".repeat(32)).is_err());
+        assert!(parse_phrase_public_key(vectors()["phrase"]["publicKeyHex"].as_str().unwrap()).is_ok());
     }
 
-    fn simple_signature(key: &SigningKey, message: &str) -> String {
-        let mut bytes = vec![ED25519_FLAG];
+    fn mldsa_signature(key: &MlDsa65PrivateKey, message: &str) -> String {
+        let sig: MlDsa65Signature = key
+            .try_sign_with_rng(&mut rand::thread_rng(), message.as_bytes())
+            .unwrap();
+        let mut bytes = vec![MLDSA65_FLAG];
+        bytes.extend_from_slice(sig.as_ref());
+        bytes.extend_from_slice(key.public_key().as_ref());
+        BASE64.encode(bytes)
+    }
+
+    fn ed25519_signature(key: &SigningKey, message: &str) -> String {
+        let mut bytes = vec![0x00];
         bytes.extend_from_slice(&key.sign(message.as_bytes()).to_bytes());
         bytes.extend_from_slice(key.verifying_key().as_bytes());
         BASE64.encode(bytes)
     }
 
     #[test]
-    fn phrase_signature_must_come_from_the_key() {
-        let key = SigningKey::from_bytes(&[3u8; 32]);
-        let pk = key.verifying_key().to_bytes();
+    fn mldsa_phrase_signature_must_come_from_the_key() {
+        let key = MlDsa65PrivateKey::new([3u8; 32]);
+        let pk = PhraseKey::from_bytes(key.public_key().as_ref()).unwrap();
         let message = account_lookup_message(&pk, "n1");
-        let sig = simple_signature(&key, &message);
+        let sig = mldsa_signature(&key, &message);
         verify_phrase_signature(&pk, &message, &sig).unwrap();
 
         assert!(verify_phrase_signature(&pk, &account_lookup_message(&pk, "n2"), &sig).is_err());
-        let other = SigningKey::from_bytes(&[4u8; 32]);
-        let other_sig = simple_signature(&other, &message);
-        assert!(verify_phrase_signature(&pk, &message, &other_sig).is_err());
+        let other = MlDsa65PrivateKey::new([4u8; 32]);
+        assert!(verify_phrase_signature(&pk, &message, &mldsa_signature(&other, &message)).is_err());
+        // An Ed25519 signature can't stand in for the ML-DSA-65 key.
+        let ed = SigningKey::from_bytes(&[3u8; 32]);
+        assert!(verify_phrase_signature(&pk, &message, &ed25519_signature(&ed, &message)).is_err());
+    }
+
+    /// Clients sign with the TypeScript SDK (`MLDSA65Keypair.sign` over the raw UTF-8 message,
+    /// empty FIPS 204 context); this fixture was made that way with the shared vector's key.
+    #[test]
+    fn verifies_typescript_sdk_signature() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/ts-mldsa65-raw-signature.json")).unwrap();
+        let message = fixture["message"].as_str().unwrap();
+        let signature = fixture["signature"].as_str().unwrap();
+        verify_phrase_signature(&vector_key(), message, signature).unwrap();
+        assert!(verify_phrase_signature(&vector_key(), "other", signature).is_err());
     }
 
     #[test]
     fn messages_bind_every_field() {
         let pk = vector_key();
+        let other = other_key();
         let base = social_account_message("https://accounts.google.com", "1", &pk, "n");
         assert_ne!(base, social_account_message("https://appleid.apple.com", "1", &pk, "n"));
         assert_ne!(base, social_account_message("https://accounts.google.com", "2", &pk, "n"));
-        assert_ne!(base, social_account_message("https://accounts.google.com", "1", &[0u8; 32], "n"));
+        assert_ne!(base, social_account_message("https://accounts.google.com", "1", &other, "n"));
         assert_ne!(base, social_account_message("https://accounts.google.com", "1", &pk, "m"));
         assert_ne!(phrase_account_message(&pk, "n"), account_lookup_message(&pk, "n"));
+        let backup = backup_verified_message("0xabc", "passkey", "n");
+        assert_ne!(backup, backup_verified_message("0xabd", "passkey", "n"));
+        assert_ne!(backup, backup_verified_message("0xabc", "phrase", "n"));
+        assert_ne!(backup, backup_verified_message("0xabc", "passkey", "m"));
+        assert_eq!(backup, backup_verified_message("0xABC", "passkey", "n"));
     }
 
     #[test]

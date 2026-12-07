@@ -330,6 +330,11 @@ pub struct AccountRecord {
     pub address: String,
     pub phrase_public_key: Vec<u8>,
     pub created_at: DateTime<Utc>,
+    /// `passkey` or `phrase` once a recoverable backup was verified.
+    #[sqlx(default)]
+    pub backup_method: Option<String>,
+    #[sqlx(default)]
+    pub backup_verified_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -345,8 +350,27 @@ pub struct AccountMembers {
     /// zkLogin member (social accounts only), always member 0.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zk_login: Option<AccountZkLoginMember>,
-    /// Hex Ed25519 phrase key (member 1 of a social account).
+    /// Hex ML-DSA-65 phrase key (member 1 of a social account, or a phrase account's own key).
     pub phrase_public_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountBackup {
+    /// `passkey` or `phrase`.
+    pub method: String,
+    pub verified_at: DateTime<Utc>,
+}
+
+/// `POST /account/backup`: the phrase key attests a verified backup.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordBackupRequest {
+    /// `passkey` (vault round trip passed) or `phrase` (recovery phrase confirmed).
+    pub method: String,
+    pub nonce: String,
+    /// SimpleSignature by the phrase key over `mysocial/account-backup/v1`.
+    pub signature: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -356,6 +380,9 @@ pub struct AccountResponse {
     /// `social` or `phrase`.
     pub kind: String,
     pub members: AccountMembers,
+    /// The verified backup; absent until onboarding has verified one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<AccountBackup>,
 }
 
 impl From<&AccountRecord> for AccountResponse {
@@ -373,6 +400,13 @@ impl From<&AccountRecord> for AccountResponse {
             members: AccountMembers {
                 zk_login,
                 phrase_public_key: hex::encode(&record.phrase_public_key),
+            },
+            backup: match (&record.backup_method, record.backup_verified_at) {
+                (Some(method), Some(verified_at)) => Some(AccountBackup {
+                    method: method.clone(),
+                    verified_at,
+                }),
+                _ => None,
             },
         }
     }

@@ -188,6 +188,10 @@ fn build_router(state: AppState, allowed_origins: &[String]) -> Router {
                 .post(myso_salt_service::handlers::account::create_social_account),
         )
         .route(
+            "/account/backup",
+            post(myso_salt_service::handlers::account::record_backup),
+        )
+        .route(
             "/.well-known/jwks.json",
             get(myso_salt_service::handlers::session_jwks),
         )
@@ -352,6 +356,7 @@ async fn schema_matches_migration(pool: &sqlx::PgPool, version: i64) -> Result<b
                 && relation_exists(pool, "wallet_vault_challenges").await?
         }
         10 => relation_exists(pool, "accounts").await?,
+        11 => column_exists(pool, "accounts", "backup_method").await?,
         _ => false,
     };
     Ok(present)

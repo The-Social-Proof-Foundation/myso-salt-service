@@ -484,7 +484,7 @@ impl SaltStore {
         sqlx::query_as::<_, crate::models::AccountRecord>(
             r#"
             SELECT id, kind, user_identifier, zklogin_iss, zklogin_sub, zklogin_address_seed,
-                   address, phrase_public_key, created_at
+                   address, phrase_public_key, created_at, backup_method, backup_verified_at
             FROM accounts
             WHERE user_identifier = $1
             "#,
@@ -502,7 +502,7 @@ impl SaltStore {
         sqlx::query_as::<_, crate::models::AccountRecord>(
             r#"
             SELECT id, kind, user_identifier, zklogin_iss, zklogin_sub, zklogin_address_seed,
-                   address, phrase_public_key, created_at
+                   address, phrase_public_key, created_at, backup_method, backup_verified_at
             FROM accounts
             WHERE phrase_public_key = $1
             "#,
@@ -511,6 +511,22 @@ impl SaltStore {
         .fetch_optional(&self.pool)
         .await
         .context("Failed to load account by phrase key")
+    }
+}
+
+impl SaltStore {
+    /// Record a verified backup for the account bound to `user_identifier`.
+    /// Returns false when no such account exists.
+    pub async fn set_account_backup(&self, user_identifier: &str, method: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE accounts SET backup_method = $2, backup_verified_at = NOW() WHERE user_identifier = $1",
+        )
+        .bind(user_identifier)
+        .bind(method)
+        .execute(&self.pool)
+        .await
+        .context("Failed to record account backup")?;
+        Ok(result.rows_affected() == 1)
     }
 }
 

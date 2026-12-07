@@ -6,6 +6,8 @@
 //! - `POST /account/phrase` (no session): register a phrase account; returns a session.
 //! - `GET /account` (session): the session's account.
 //! - `POST /account/lookup` (no session): the phrase key finds its account; returns a session.
+//! - `POST /account/backup` (session): the phrase key records that onboarding verified a
+//!   recoverable backup (passkey vault round trip or confirmed recovery phrase).
 //!
 //! The unauthenticated endpoints issue sessions from a signature alone, so they are rate-limited
 //! per IP and per key, nonces are single use, and every session they issue is logged.
@@ -21,7 +23,7 @@ use super::{authenticated_claims, client_ip};
 use crate::{
     models::{
         AccountChallengeResponse, AccountRecord, AccountResponse, AccountSessionResponse,
-        CreateSocialAccountRequest, PhraseKeyRequest,
+        CreateSocialAccountRequest, PhraseKeyRequest, RecordBackupRequest,
     },
     security::{account, session_token},
     state::AppState,
@@ -215,8 +217,10 @@ pub async fn create_social_account(
         zklogin_sub: Some(sub.to_string()),
         zklogin_address_seed: Some(request.address_seed.trim().to_string()),
         address,
-        phrase_public_key: phrase_key.to_vec(),
+        phrase_public_key: phrase_key.as_bytes().to_vec(),
         created_at: chrono::Utc::now(),
+        backup_method: None,
+        backup_verified_at: None,
     };
     let inserted = state
         .store
@@ -241,7 +245,7 @@ pub async fn create_social_account(
     Ok(Json(issue_session(&state, &record, &claims.provider, &claims.aud, false).await?))
 }
 
-/// `POST /account/phrase`: register a phrase account (plain Ed25519 address) and sign in.
+/// `POST /account/phrase`: register a phrase account (the ML-DSA-65 key's own address) and sign in.
 pub async fn create_phrase_account(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -254,7 +258,7 @@ pub async fn create_phrase_account(
     rate_limit(&state, &format!("account-session-ip:{ip}"), state.config.rate_limit_per_minute).await?;
     rate_limit(
         &state,
-        &format!("account-session-key:{}", hex::encode(phrase_key)),
+        &format!("account-session-key:{}", phrase_key.id()),
         SESSION_PER_KEY_PER_MINUTE,
     )
     .await?;
@@ -272,8 +276,10 @@ pub async fn create_phrase_account(
         zklogin_sub: None,
         zklogin_address_seed: None,
         address,
-        phrase_public_key: phrase_key.to_vec(),
+        phrase_public_key: phrase_key.as_bytes().to_vec(),
         created_at: chrono::Utc::now(),
+        backup_method: None,
+        backup_verified_at: None,
     };
     let inserted = state
         .store
@@ -318,7 +324,7 @@ pub async fn lookup_account(
     rate_limit(&state, &format!("account-session-ip:{ip}"), state.config.rate_limit_per_minute).await?;
     rate_limit(
         &state,
-        &format!("account-session-key:{}", hex::encode(phrase_key)),
+        &format!("account-session-key:{}", phrase_key.id()),
         SESSION_PER_KEY_PER_MINUTE,
     )
     .await?;
@@ -329,7 +335,7 @@ pub async fn lookup_account(
 
     let record = state
         .store
-        .get_account_by_phrase_key(&phrase_key)
+        .get_account_by_phrase_key(phrase_key.as_bytes())
         .await
         .map_err(internal("Failed to look up account"))?
         .ok_or((
@@ -338,4 +344,46 @@ pub async fn lookup_account(
         ))?;
     info!(address = %record.address, ip = %ip, kind = %record.kind, "account lookup; session issued");
     Ok(Json(issue_session(&state, &record, "phrase", &request.client_id, true).await?))
+}
+
+/// `POST /account/backup`: the phrase key attests that onboarding verified a recoverable backup.
+/// Only the device holding the phrase key can sign it, so the session alone can't mark a backup.
+pub async fn record_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<RecordBackupRequest>,
+) -> Result<Json<AccountResponse>, ApiError> {
+    let claims = authenticated_claims(&state, &headers).await?;
+    let method = request.method.trim();
+    if !account::BACKUP_METHODS.contains(&method) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "method must be `passkey` or `phrase`".to_string(),
+        ));
+    }
+    let record = state
+        .store
+        .get_account_by_user(&claims.sub)
+        .await
+        .map_err(internal("Failed to load account"))?
+        .ok_or((StatusCode::NOT_FOUND, "No account".to_string()))?;
+    let phrase_key = account::PhraseKey::from_bytes(&record.phrase_public_key)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Corrupt account key".to_string()))?;
+    let message = account::backup_verified_message(&record.address, method, &request.nonce);
+    account::verify_phrase_signature(&phrase_key, &message, &request.signature).map_err(bad_signature)?;
+    consume_nonce(&state, &request.nonce).await?;
+
+    state
+        .store
+        .set_account_backup(&claims.sub, method)
+        .await
+        .map_err(internal("Failed to record account backup"))?;
+    info!(address = %record.address, method, "account backup verified");
+    let record = state
+        .store
+        .get_account_by_user(&claims.sub)
+        .await
+        .map_err(internal("Failed to load account"))?
+        .ok_or((StatusCode::NOT_FOUND, "No account".to_string()))?;
+    Ok(Json(AccountResponse::from(&record)))
 }

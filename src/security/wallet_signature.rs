@@ -1,19 +1,21 @@
-//! Ed25519 signature verification for wallet authentication.
+//! Signature verification for wallet authentication.
 //!
-//! Expects base64-encoded Ed25519 SimpleSignature format:
-//! - Byte 0: 0x00 (Ed25519 scheme flag)
-//! - Bytes 1-64: Ed25519 signature (64 bytes)
-//! - Bytes 65-96: Ed25519 public key (32 bytes)
+//! Expects a base64-encoded SimpleSignature, `flag || signature || public_key`:
+//! - Ed25519: `0x00 || sig (64) || pk (32)`
+//! - ML-DSA-65: `0x07 || sig (3309) || pk (1952)`
+//!
+//! The signer's address must equal the claimed `address`.
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use myso_sdk_types::Ed25519PublicKey;
+use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
+use myso_sdk_types::{Ed25519PublicKey, MlDsa65Signature};
+
+use super::account::{PhraseKey, MLDSA65_FLAG};
 
 const ED25519_FLAG: u8 = 0x00;
 const ED25519_SIG_LEN: usize = 64;
-const ED25519_PUBKEY_LEN: usize = 32;
-const SIMPLE_SIG_LEN: usize = 1 + ED25519_SIG_LEN + ED25519_PUBKEY_LEN;
+const ED25519_KEY_LEN: usize = 32;
 
 /// Normalize a MySo address for comparison (lowercase, ensure 0x prefix).
 fn normalize_address(addr: &str) -> String {
@@ -29,52 +31,42 @@ fn normalize_address(addr: &str) -> String {
 ///
 /// - `address`: MySo-style address (0x + 64 hex chars)
 /// - `message`: The message that was signed (e.g. challenge text)
-/// - `signature_b64`: Base64-encoded Ed25519 SimpleSignature (97 bytes)
+/// - `signature_b64`: Base64-encoded Ed25519 or ML-DSA-65 SimpleSignature
 pub fn verify_wallet_signature(address: &str, message: &str, signature_b64: &str) -> Result<()> {
     let bytes = BASE64
         .decode(signature_b64.trim())
         .context("Invalid base64 in signature")?;
-
-    if bytes.len() != SIMPLE_SIG_LEN {
-        anyhow::bail!(
-            "Invalid signature length: expected {} bytes, got {}",
-            SIMPLE_SIG_LEN,
-            bytes.len()
-        );
+    let (flag, rest) = bytes.split_first().context("Empty signature")?;
+    let sig_len = match *flag {
+        ED25519_FLAG => ED25519_SIG_LEN,
+        MLDSA65_FLAG => MlDsa65Signature::LENGTH,
+        other => anyhow::bail!(
+            "Unsupported signature scheme: expected Ed25519 (0x00) or ML-DSA-65 (0x07), got 0x{other:02x}"
+        ),
+    };
+    if rest.len() <= sig_len {
+        anyhow::bail!("Invalid signature length: {} bytes", bytes.len());
     }
-
-    if bytes[0] != ED25519_FLAG {
-        anyhow::bail!("Unsupported signature scheme: expected Ed25519 (0x00), got 0x{:02x}", bytes[0]);
-    }
-
-    let sig_bytes: [u8; ED25519_SIG_LEN] = bytes[1..(1 + ED25519_SIG_LEN)]
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Invalid signature slice"))?;
-    let pubkey_bytes: [u8; ED25519_PUBKEY_LEN] = bytes[(1 + ED25519_SIG_LEN)..]
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Invalid public key slice"))?;
-
-    let public_key = Ed25519PublicKey::new(pubkey_bytes);
-    let derived_address = public_key.derive_address().to_string();
-
-    let normalized_request = normalize_address(address);
-    let normalized_derived = normalize_address(&derived_address);
-
-    if normalized_request != normalized_derived {
+    let (sig, key) = rest.split_at(sig_len);
+    let derived_address = if *flag == MLDSA65_FLAG {
+        let public_key = PhraseKey::from_bytes(key).context("Invalid public key")?;
+        public_key.verify(message, signature_b64)?;
+        public_key.address()
+    } else {
+        let key: [u8; ED25519_KEY_LEN] = key.try_into().context("Invalid Ed25519 public key length")?;
+        let signature = Signature::from_bytes(sig.try_into().expect("length checked"));
+        VerifyingKey::from_bytes(&key)
+            .context("Invalid Ed25519 public key")?
+            .verify(message.as_bytes(), &signature)
+            .context("Signature verification failed")?;
+        Ed25519PublicKey::new(key).derive_address().to_string()
+    };
+    if normalize_address(address) != normalize_address(&derived_address) {
         anyhow::bail!(
             "Address mismatch: request address does not match signer (derived: {})",
             derived_address
         );
     }
-
-    let verifying_key = VerifyingKey::from_bytes(&pubkey_bytes)
-        .context("Invalid Ed25519 public key")?;
-    let signature = Signature::from_bytes(&sig_bytes);
-
-    verifying_key
-        .verify(message.as_bytes(), &signature)
-        .context("Signature verification failed")?;
-
     Ok(())
 }
 
@@ -83,6 +75,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::Signer;
     use ed25519_dalek::SigningKey;
+    use myso_sdk_types::Ed25519PublicKey;
     use rand::rngs::OsRng;
 
     fn make_simple_signature(signing_key: &SigningKey, message: &[u8]) -> Vec<u8> {
@@ -133,5 +126,30 @@ mod tests {
 
         let result = verify_wallet_signature(&address, "tampered message", &sig_b64);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_verify_wallet_signature_mldsa65() {
+        use myso_crypto::mldsa65::MlDsa65PrivateKey;
+        use signature::RandomizedSigner;
+
+        let key = MlDsa65PrivateKey::new([9u8; 32]);
+        let public_key = key.public_key();
+        let address = public_key.derive_address().to_string();
+        let message = "Sign in to MySocial at 2026-12-07";
+        let sig: myso_sdk_types::MlDsa65Signature =
+            key.try_sign_with_rng(&mut OsRng, message.as_bytes()).unwrap();
+        let mut bytes = vec![MLDSA65_FLAG];
+        bytes.extend_from_slice(sig.as_ref());
+        bytes.extend_from_slice(public_key.as_ref());
+        let sig_b64 = BASE64.encode(&bytes);
+
+        verify_wallet_signature(&address, message, &sig_b64).unwrap();
+        assert!(verify_wallet_signature(&address, "tampered", &sig_b64).is_err());
+        let wrong_address = "0x0000000000000000000000000000000000000000000000000000000000000001";
+        assert!(verify_wallet_signature(wrong_address, message, &sig_b64).is_err());
+        // An Ed25519 flag on ML-DSA-65 bytes is refused.
+        bytes[0] = ED25519_FLAG;
+        assert!(verify_wallet_signature(&address, message, &BASE64.encode(&bytes)).is_err());
     }
 }
