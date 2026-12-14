@@ -370,7 +370,16 @@ pub async fn record_backup(
     let phrase_key = account::PhraseKey::from_bytes(&record.phrase_public_key)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Corrupt account key".to_string()))?;
     let message = account::backup_verified_message(&record.address, method, &request.nonce);
-    account::verify_phrase_signature(&phrase_key, &message, &request.signature).map_err(bad_signature)?;
+    super::verify_account_key_signature(
+        &state,
+        &record.address,
+        &phrase_key,
+        &message,
+        &request.signature,
+        request.aliases_object_id.as_deref(),
+    )
+    .await
+    .map_err(bad_signature)?;
     consume_nonce(&state, &request.nonce).await?;
 
     state

@@ -112,6 +112,19 @@ pub fn normalize_iss(iss: &str) -> String {
     }
 }
 
+/// The ML-DSA-65 key that made `signature_b64` (a SimpleSignature carries its public key).
+/// Callers still verify the signature with it.
+pub fn signature_signer(signature_b64: &str) -> Result<PhraseKey> {
+    let bytes = BASE64
+        .decode(signature_b64.trim())
+        .context("Invalid base64 in signature")?;
+    let (flag, rest) = bytes.split_first().context("signature is empty")?;
+    if *flag != MLDSA65_FLAG || rest.len() != MlDsa65Signature::LENGTH + MlDsa65PublicKey::LENGTH {
+        bail!("signature must be an ML-DSA-65 SimpleSignature");
+    }
+    PhraseKey::from_bytes(&rest[MlDsa65Signature::LENGTH..])
+}
+
 /// Parse a hex (optionally `0x`) ML-DSA-65 phrase public key.
 pub fn parse_phrase_public_key(hex_key: &str) -> Result<PhraseKey> {
     let trimmed = hex_key.trim();

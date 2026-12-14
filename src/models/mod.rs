@@ -220,8 +220,11 @@ pub struct PutWalletVaultRequest {
     pub recovery_kdf_salt: String,
     pub vault: String,
     pub nonce: String,
-    /// Ed25519 SimpleSignature by the account's phrase key over the vault possession message.
+    /// SimpleSignature over the vault possession message: by the account's phrase member, or by
+    /// a rotated phrase key that is an on-chain address alias of the account.
     pub signature: String,
+    /// The account's `AddressAliases` object, when a rotated phrase key (an alias) signs.
+    pub aliases_object_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -408,8 +411,11 @@ pub struct RecordBackupRequest {
     /// `passkey` (vault round trip passed) or `phrase` (recovery phrase confirmed).
     pub method: String,
     pub nonce: String,
-    /// SimpleSignature by the phrase key over `mysocial/account-backup/v1`.
+    /// SimpleSignature over `mysocial/account-backup/v1`: by the phrase member, or by a rotated
+    /// phrase key that is an on-chain address alias of the account.
     pub signature: String,
+    /// The account's `AddressAliases` object, when a rotated phrase key (an alias) signs.
+    pub aliases_object_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -44,6 +44,8 @@ pub struct Config {
     pub allowed_clients: Vec<AllowedClient>,
     /// My indexer GraphQL HTTP endpoint. When set, platforms are fetched at startup and merged with env.
     pub myso_indexer_graphql_url: Option<String>,
+    /// Fullnode JSON-RPC, read to check an account's on-chain address aliases.
+    pub myso_rpc_url: String,
     pub indexer_platforms_page_limit: u32,
     /// If true, skip indexer platforms with no URL under `platform_links_redirect_keys` in `links`.
     pub require_redirect_uri_from_links: bool,
@@ -104,6 +106,8 @@ impl Config {
             allowed_clients_env: parse_allowed_clients_for_auth()?,
             allowed_clients: Vec::new(),
             myso_indexer_graphql_url: env::var("MYSO_INDEXER_GRAPHQL_URL").ok(),
+            myso_rpc_url: env::var("MYSO_RPC_URL")
+                .unwrap_or_else(|_| "https://fullnode.testnet.mysocial.network:443".to_string()),
             indexer_platforms_page_limit: env::var("INDEXER_PLATFORMS_PAGE_LIMIT")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -438,6 +442,7 @@ mod tests {
             allowed_clients_env: vec![],
             allowed_clients: vec![],
             myso_indexer_graphql_url: None,
+            myso_rpc_url: "http://127.0.0.1:9000".to_string(),
             indexer_platforms_page_limit: 200,
             require_redirect_uri_from_links: false,
             platform_status_allowlist: None,

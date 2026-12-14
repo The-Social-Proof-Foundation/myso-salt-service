@@ -916,7 +916,16 @@ pub async fn put_wallet_vault(
         &vault_hash,
         &request.nonce,
     );
-    account_keys::verify_phrase_signature(&phrase_key, &message, &request.signature).map_err(|e| {
+    verify_account_key_signature(
+        &state,
+        &account.address,
+        &phrase_key,
+        &message,
+        &request.signature,
+        request.aliases_object_id.as_deref(),
+    )
+    .await
+    .map_err(|e| {
         error!("Vault proof of possession failed: {}", e);
         (StatusCode::UNAUTHORIZED, "Invalid vault signature".to_string())
     })?;
@@ -1069,6 +1078,34 @@ fn alias_key_backup_response(record: AliasKeyBackupRecord) -> AliasKeyBackupResp
         prf_salt: record.prf_salt,
         ciphertext: record.ciphertext,
     }
+}
+
+/// Verify a signature by the account's key: its phrase member, or (with `aliases_object_id`) a
+/// rotated phrase key that is currently an on-chain address alias of the account.
+pub(crate) async fn verify_account_key_signature(
+    state: &AppState,
+    account_address: &str,
+    phrase_key: &account_keys::PhraseKey,
+    message: &str,
+    signature: &str,
+    aliases_object_id: Option<&str>,
+) -> anyhow::Result<()> {
+    if account_keys::verify_phrase_signature(phrase_key, message, signature).is_ok() {
+        return Ok(());
+    }
+    let Some(aliases_object_id) = aliases_object_id else {
+        anyhow::bail!("signature is not from the account's phrase key");
+    };
+    let signer = account_keys::signature_signer(signature)?;
+    signer.verify(message, signature)?;
+    crate::security::account_alias::require_account_alias(
+        &state.http_client,
+        &state.config.myso_rpc_url,
+        account_address,
+        aliases_object_id,
+        &signer,
+    )
+    .await
 }
 
 fn vault_response(record: WalletVaultRecord) -> WalletVaultResponse {
