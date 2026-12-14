@@ -404,6 +404,58 @@ impl SaltStore {
         Ok(())
     }
 
+    pub async fn get_alias_key_backup(
+        &self,
+        user_identifier: &str,
+    ) -> Result<Option<crate::models::AliasKeyBackupRecord>> {
+        sqlx::query_as::<_, crate::models::AliasKeyBackupRecord>(
+            r#"
+            SELECT user_identifier, address, alias_address, credential_id, passkey_rp_id,
+                   prf_salt, ciphertext, updated_at
+            FROM alias_key_backups
+            WHERE user_identifier = $1
+            "#,
+        )
+        .bind(user_identifier)
+        .fetch_optional(&self.pool)
+        .await
+        .context("Failed to load alias key backup")
+    }
+
+    pub async fn upsert_alias_key_backup(
+        &self,
+        record: &crate::models::AliasKeyBackupRecord,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO alias_key_backups (
+                user_identifier, address, alias_address, credential_id, passkey_rp_id,
+                prf_salt, ciphertext, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+            ON CONFLICT (user_identifier) DO UPDATE SET
+                address = EXCLUDED.address,
+                alias_address = EXCLUDED.alias_address,
+                credential_id = EXCLUDED.credential_id,
+                passkey_rp_id = EXCLUDED.passkey_rp_id,
+                prf_salt = EXCLUDED.prf_salt,
+                ciphertext = EXCLUDED.ciphertext,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(&record.user_identifier)
+        .bind(&record.address)
+        .bind(&record.alias_address)
+        .bind(&record.credential_id)
+        .bind(&record.passkey_rp_id)
+        .bind(&record.prf_salt)
+        .bind(&record.ciphertext)
+        .execute(&self.pool)
+        .await
+        .context("Failed to store alias key backup")?;
+        Ok(())
+    }
+
     pub async fn set_refresh_wallet_address(
         &self,
         user_identifier: &str,

@@ -169,6 +169,11 @@ fn build_router(state: AppState, allowed_origins: &[String]) -> Router {
             get(myso_salt_service::handlers::get_wallet_vault_by_passkey),
         )
         .route(
+            "/wallet-vault/alias-key",
+            get(myso_salt_service::handlers::get_alias_key_backup)
+                .put(myso_salt_service::handlers::put_alias_key_backup),
+        )
+        .route(
             "/wallet-vault",
             get(myso_salt_service::handlers::get_wallet_vault)
                 .put(myso_salt_service::handlers::put_wallet_vault),

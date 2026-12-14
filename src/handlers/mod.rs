@@ -19,6 +19,7 @@ use crate::{
         AuthCallbackRequest, AuthCallbackResponse, LogoutRequest, RefreshRequest,
         RefreshResponse, WalletAuthRequest, PutWalletVaultRequest, WalletVaultRecord,
         WalletVaultResponse, PasskeyVaultResponse, VaultChallengeResponse,
+        AliasKeyBackupRecord, AliasKeyBackupResponse, PutAliasKeyBackupRequest,
     },
     security::{
         account as account_keys,
@@ -954,6 +955,120 @@ pub async fn put_wallet_vault(
         (StatusCode::INTERNAL_SERVER_ERROR, "Vault storage failed".to_string())
     })?;
     Ok(Json(vault_response(record)))
+}
+
+pub async fn get_alias_key_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AliasKeyBackupResponse>, (StatusCode, String)> {
+    let subject = authenticated_subject(&state, &headers).await?;
+    let record = state
+        .store
+        .get_alias_key_backup(&subject)
+        .await
+        .map_err(|e| {
+            error!("Failed to load alias key backup: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Database error".to_string())
+        })?
+        .ok_or((StatusCode::NOT_FOUND, "No alias key backup".to_string()))?;
+    Ok(Json(alias_key_backup_response(record)))
+}
+
+/// Store a browser alias key's passkey-encrypted backup. The alias key signs the write; whether
+/// it is still an alias of the account on chain is checked by the client that restores it.
+pub async fn put_alias_key_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<PutAliasKeyBackupRequest>,
+) -> Result<Json<AliasKeyBackupResponse>, (StatusCode, String)> {
+    let subject = authenticated_subject(&state, &headers).await?;
+    for (label, value) in [
+        ("credentialId", request.credential_id.as_str()),
+        ("prfSalt", request.prf_salt.as_str()),
+        ("ciphertext", request.ciphertext.as_str()),
+        ("nonce", request.nonce.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            return Err((StatusCode::BAD_REQUEST, format!("{label} is required")));
+        }
+        bounded(value, label)?;
+    }
+    if let Some(value) = request.passkey_rp_id.as_deref() {
+        bounded(value, "passkeyRpId")?;
+    }
+    let account = state
+        .store
+        .get_account_by_user(&subject)
+        .await
+        .map_err(|e| {
+            error!("Failed to load account for alias key backup: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Database error".to_string())
+        })?
+        .ok_or((StatusCode::CONFLICT, "Create the account first".to_string()))?;
+    if !account.address.eq_ignore_ascii_case(request.address.trim()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Backup address must be the account address".to_string(),
+        ));
+    }
+    let alias_key = account_keys::parse_phrase_public_key(&request.alias_public_key)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "aliasPublicKey must be an ML-DSA-65 key".to_string()))?;
+    let alias_address = alias_key.address();
+    let ciphertext_hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(request.ciphertext.as_bytes()))
+    };
+    let message = account_keys::alias_key_backup_message(
+        &subject,
+        &account.address,
+        &alias_address,
+        &ciphertext_hash,
+        &request.nonce,
+    );
+    alias_key.verify(&message, &request.signature).map_err(|e| {
+        error!("Alias key backup signature failed: {}", e);
+        (StatusCode::UNAUTHORIZED, "Invalid alias key signature".to_string())
+    })?;
+    let consumed = state
+        .store
+        .consume_vault_challenge(&request.nonce, &subject)
+        .await
+        .map_err(|e| {
+            error!("Failed to consume vault challenge: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Challenge check failed".to_string())
+        })?;
+    if !consumed {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Vault challenge is invalid or already used".to_string(),
+        ));
+    }
+    let record = AliasKeyBackupRecord {
+        user_identifier: subject,
+        address: account.address.to_lowercase(),
+        alias_address,
+        credential_id: request.credential_id,
+        passkey_rp_id: request.passkey_rp_id,
+        prf_salt: request.prf_salt,
+        ciphertext: request.ciphertext,
+        updated_at: chrono::Utc::now(),
+    };
+    state.store.upsert_alias_key_backup(&record).await.map_err(|e| {
+        error!("Failed to store alias key backup: {}", e);
+        (StatusCode::INTERNAL_SERVER_ERROR, "Backup storage failed".to_string())
+    })?;
+    Ok(Json(alias_key_backup_response(record)))
+}
+
+fn alias_key_backup_response(record: AliasKeyBackupRecord) -> AliasKeyBackupResponse {
+    AliasKeyBackupResponse {
+        address: record.address,
+        alias_address: record.alias_address,
+        credential_id: record.credential_id,
+        passkey_rp_id: record.passkey_rp_id,
+        prf_salt: record.prf_salt,
+        ciphertext: record.ciphertext,
+    }
 }
 
 fn vault_response(record: WalletVaultRecord) -> WalletVaultResponse {

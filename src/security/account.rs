@@ -167,6 +167,24 @@ pub fn backup_verified_message(address: &str, method: &str, nonce: &str) -> Stri
     )
 }
 
+/// Signed by a browser's alias key to store its passkey-encrypted backup for the session's account.
+pub fn alias_key_backup_message(
+    sub: &str,
+    address: &str,
+    alias_address: &str,
+    ciphertext_hash: &str,
+    nonce: &str,
+) -> String {
+    format!(
+        "mysocial/alias-key-backup/v1\n{}\n{}\n{}\n{}\n{}",
+        sub.trim(),
+        address.trim().to_lowercase(),
+        alias_address.trim().to_lowercase(),
+        ciphertext_hash.trim(),
+        nonce.trim()
+    )
+}
+
 /// Split an OAuth session subject (`iss:sub`) into its issuer and subject. Subjects from
 /// Google and Apple never contain `:`; issuers may (`https://`). Phrase sessions (`wallet:`) are
 /// not OAuth subjects.

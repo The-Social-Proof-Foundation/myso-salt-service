@@ -250,6 +250,45 @@ pub struct PasskeyVaultResponse {
     pub vault: String,
 }
 
+/// A browser's ML-DSA-65 alias key, encrypted under a passkey PRF-derived key (ciphertext only).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct AliasKeyBackupRecord {
+    pub user_identifier: String,
+    pub address: String,
+    pub alias_address: String,
+    pub credential_id: String,
+    pub passkey_rp_id: Option<String>,
+    pub prf_salt: String,
+    pub ciphertext: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PutAliasKeyBackupRequest {
+    pub address: String,
+    /// The alias key's ML-DSA-65 public key, hex.
+    pub alias_public_key: String,
+    pub credential_id: String,
+    pub passkey_rp_id: Option<String>,
+    pub prf_salt: String,
+    pub ciphertext: String,
+    pub nonce: String,
+    /// SimpleSignature by the alias key over the alias key backup message.
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AliasKeyBackupResponse {
+    pub address: String,
+    pub alias_address: String,
+    pub credential_id: String,
+    pub passkey_rp_id: Option<String>,
+    pub prf_salt: String,
+    pub ciphertext: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VaultChallengeResponse {
     pub nonce: String,
