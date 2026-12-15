@@ -197,6 +197,10 @@ fn build_router(state: AppState, allowed_origins: &[String]) -> Router {
             post(myso_salt_service::handlers::account::record_backup),
         )
         .route(
+            "/account/phrase-alias",
+            post(myso_salt_service::handlers::account::register_phrase_alias),
+        )
+        .route(
             "/.well-known/jwks.json",
             get(myso_salt_service::handlers::session_jwks),
         )

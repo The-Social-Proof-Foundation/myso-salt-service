@@ -23,7 +23,7 @@ use super::{authenticated_claims, client_ip};
 use crate::{
     models::{
         AccountChallengeResponse, AccountRecord, AccountResponse, AccountSessionResponse,
-        CreateSocialAccountRequest, PhraseKeyRequest, RecordBackupRequest,
+        CreateSocialAccountRequest, PhraseKeyRequest, RecordBackupRequest, RegisterPhraseAliasRequest,
     },
     security::{account, session_token},
     state::AppState,
@@ -266,6 +266,18 @@ pub async fn create_phrase_account(
     let message = account::phrase_account_message(&phrase_key, &request.nonce);
     account::verify_phrase_signature(&phrase_key, &message, &request.signature).map_err(bad_signature)?;
     consume_nonce(&state, &request.nonce).await?;
+    if state
+        .store
+        .get_account_by_phrase_alias(phrase_key.as_bytes())
+        .await
+        .map_err(internal("Failed to look up phrase alias"))?
+        .is_some()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "This recovery phrase was a replacement phrase for another account, so it can't start a new one".to_string(),
+        ));
+    }
 
     let address = account::phrase_account_address(&phrase_key);
     let record = AccountRecord {
@@ -333,17 +345,86 @@ pub async fn lookup_account(
     account::verify_phrase_signature(&phrase_key, &message, &request.signature).map_err(bad_signature)?;
     consume_nonce(&state, &request.nonce).await?;
 
-    let record = state
+    let record = match state
         .store
         .get_account_by_phrase_key(phrase_key.as_bytes())
         .await
         .map_err(internal("Failed to look up account"))?
-        .ok_or((
+    {
+        Some(record) => record,
+        None => rotated_phrase_account(&state, &phrase_key).await?.ok_or((
             StatusCode::NOT_FOUND,
             "This phrase doesn't match an account".to_string(),
-        ))?;
+        ))?,
+    };
     info!(address = %record.address, ip = %ip, kind = %record.kind, "account lookup; session issued");
     Ok(Json(issue_session(&state, &record, "phrase", &request.client_id, true).await?))
+}
+
+/// The account a rotated phrase key was recorded for, while the key is still one of its on-chain
+/// address aliases. `None` when it was never recorded or has since been removed on chain.
+async fn rotated_phrase_account(
+    state: &AppState,
+    phrase_key: &account::PhraseKey,
+) -> Result<Option<AccountRecord>, ApiError> {
+    let Some((record, aliases_object_id)) = state
+        .store
+        .get_account_by_phrase_alias(phrase_key.as_bytes())
+        .await
+        .map_err(internal("Failed to look up phrase alias"))?
+    else {
+        return Ok(None);
+    };
+    match crate::security::account_alias::require_account_alias(
+        &state.http_client,
+        &state.config.myso_rpc_url,
+        &record.address,
+        &aliases_object_id,
+        phrase_key,
+    )
+    .await
+    {
+        Ok(()) => Ok(Some(record)),
+        Err(e) => {
+            warn!(address = %record.address, "rotated phrase is no longer an alias: {e}");
+            Ok(None)
+        }
+    }
+}
+
+/// `POST /account/phrase-alias`: a rotated phrase key on a signed-in device proves it is an
+/// on-chain address alias of the session's account, so the phrase alone can sign in to it later.
+pub async fn register_phrase_alias(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<RegisterPhraseAliasRequest>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticated_claims(&state, &headers).await?;
+    let record = state
+        .store
+        .get_account_by_user(&claims.sub)
+        .await
+        .map_err(internal("Failed to load account"))?
+        .ok_or((StatusCode::NOT_FOUND, "No account".to_string()))?;
+    let phrase_key = account::PhraseKey::from_bytes(&record.phrase_public_key)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Corrupt account key".to_string()))?;
+    let message = account::phrase_alias_message(&record.address, &request.nonce);
+    let rotated_signer = super::verify_account_key_signature(
+        &state,
+        &record.address,
+        &phrase_key,
+        &message,
+        &request.signature,
+        Some(&request.aliases_object_id),
+    )
+    .await
+    .map_err(bad_signature)?;
+    consume_nonce(&state, &request.nonce).await?;
+    if let Some(signer) = rotated_signer {
+        super::remember_phrase_alias(&state, &claims.sub, &signer, &request.aliases_object_id).await;
+        info!(address = %record.address, "rotated phrase key recorded");
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /account/backup`: the phrase key attests that onboarding verified a recoverable backup.
@@ -370,7 +451,7 @@ pub async fn record_backup(
     let phrase_key = account::PhraseKey::from_bytes(&record.phrase_public_key)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Corrupt account key".to_string()))?;
     let message = account::backup_verified_message(&record.address, method, &request.nonce);
-    super::verify_account_key_signature(
+    let rotated_signer = super::verify_account_key_signature(
         &state,
         &record.address,
         &phrase_key,
@@ -381,6 +462,9 @@ pub async fn record_backup(
     .await
     .map_err(bad_signature)?;
     consume_nonce(&state, &request.nonce).await?;
+    if let (Some(signer), Some(aliases_object_id)) = (&rotated_signer, request.aliases_object_id.as_deref()) {
+        super::remember_phrase_alias(&state, &claims.sub, signer, aliases_object_id).await;
+    }
 
     state
         .store

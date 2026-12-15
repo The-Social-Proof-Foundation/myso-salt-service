@@ -916,7 +916,7 @@ pub async fn put_wallet_vault(
         &vault_hash,
         &request.nonce,
     );
-    verify_account_key_signature(
+    let rotated_signer = verify_account_key_signature(
         &state,
         &account.address,
         &phrase_key,
@@ -942,6 +942,9 @@ pub async fn put_wallet_vault(
             StatusCode::UNAUTHORIZED,
             "Vault challenge is invalid or already used".to_string(),
         ));
+    }
+    if let (Some(signer), Some(aliases_object_id)) = (&rotated_signer, request.aliases_object_id.as_deref()) {
+        remember_phrase_alias(&state, &subject, signer, aliases_object_id).await;
     }
 
     let address = request.address.trim().to_lowercase();
@@ -1081,7 +1084,8 @@ fn alias_key_backup_response(record: AliasKeyBackupRecord) -> AliasKeyBackupResp
 }
 
 /// Verify a signature by the account's key: its phrase member, or (with `aliases_object_id`) a
-/// rotated phrase key that is currently an on-chain address alias of the account.
+/// rotated phrase key that is currently an on-chain address alias of the account. Returns the
+/// rotated key when one signed.
 pub(crate) async fn verify_account_key_signature(
     state: &AppState,
     account_address: &str,
@@ -1089,9 +1093,9 @@ pub(crate) async fn verify_account_key_signature(
     message: &str,
     signature: &str,
     aliases_object_id: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<account_keys::PhraseKey>> {
     if account_keys::verify_phrase_signature(phrase_key, message, signature).is_ok() {
-        return Ok(());
+        return Ok(None);
     }
     let Some(aliases_object_id) = aliases_object_id else {
         anyhow::bail!("signature is not from the account's phrase key");
@@ -1105,7 +1109,25 @@ pub(crate) async fn verify_account_key_signature(
         aliases_object_id,
         &signer,
     )
-    .await
+    .await?;
+    Ok(Some(signer))
+}
+
+/// Remember a rotated phrase key that just proved it is an alias of the account, so the phrase
+/// alone can sign in to it later. A failure only costs that later lookup, so it is logged.
+pub(crate) async fn remember_phrase_alias(
+    state: &AppState,
+    user_identifier: &str,
+    signer: &account_keys::PhraseKey,
+    aliases_object_id: &str,
+) {
+    if let Err(e) = state
+        .store
+        .upsert_phrase_alias(signer.as_bytes(), user_identifier, aliases_object_id.trim())
+        .await
+    {
+        error!("Failed to remember rotated phrase key: {}", e);
+    }
 }
 
 fn vault_response(record: WalletVaultRecord) -> WalletVaultResponse {

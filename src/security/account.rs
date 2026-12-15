@@ -170,6 +170,15 @@ pub fn account_lookup_message(phrase_key: &PhraseKey, nonce: &str) -> String {
 /// Backup methods that count as a verified, recoverable backup of the phrase key.
 pub const BACKUP_METHODS: [&str; 2] = ["passkey", "phrase"];
 
+/// Signed by a rotated phrase key to record it for the account, so the phrase alone finds it.
+pub fn phrase_alias_message(address: &str, nonce: &str) -> String {
+    format!(
+        "mysocial/account-phrase-alias/v1\n{}\n{}",
+        address.trim().to_lowercase(),
+        nonce.trim()
+    )
+}
+
 /// Signed by the phrase key once onboarding has verified a backup of it.
 pub fn backup_verified_message(address: &str, method: &str, nonce: &str) -> String {
     format!(

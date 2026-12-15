@@ -404,6 +404,17 @@ pub struct AccountBackup {
     pub verified_at: DateTime<Utc>,
 }
 
+/// `POST /account/phrase-alias`: a rotated phrase key records itself for the account.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterPhraseAliasRequest {
+    pub nonce: String,
+    /// SimpleSignature over `mysocial/account-phrase-alias/v1` by the rotated phrase key.
+    pub signature: String,
+    /// The account's `AddressAliases` object, which must list the signer.
+    pub aliases_object_id: String,
+}
+
 /// `POST /account/backup`: the phrase key attests a verified backup.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -582,4 +582,52 @@ impl SaltStore {
     }
 }
 
+impl SaltStore {
+    /// Remember a rotated phrase key that proved it is an address alias of the account.
+    pub async fn upsert_phrase_alias(
+        &self,
+        phrase_public_key: &[u8],
+        user_identifier: &str,
+        aliases_object_id: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO account_phrase_aliases (phrase_public_key, user_identifier, aliases_object_id)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (phrase_public_key) DO UPDATE
+            SET user_identifier = EXCLUDED.user_identifier,
+                aliases_object_id = EXCLUDED.aliases_object_id
+            "#,
+        )
+        .bind(phrase_public_key)
+        .bind(user_identifier)
+        .bind(aliases_object_id)
+        .execute(&self.pool)
+        .await
+        .context("Failed to store phrase alias")?;
+        Ok(())
+    }
+
+    /// The account a rotated phrase key was recorded for, with its `AddressAliases` object id.
+    pub async fn get_account_by_phrase_alias(
+        &self,
+        phrase_public_key: &[u8],
+    ) -> Result<Option<(crate::models::AccountRecord, String)>> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT user_identifier, aliases_object_id FROM account_phrase_aliases WHERE phrase_public_key = $1",
+        )
+        .bind(phrase_public_key)
+        .fetch_optional(&self.pool)
+        .await
+        .context("Failed to load phrase alias")?;
+        let Some((user_identifier, aliases_object_id)) = row else {
+            return Ok(None);
+        };
+        Ok(self
+            .get_account_by_user(&user_identifier)
+            .await?
+            .map(|account| (account, aliases_object_id)))
+    }
+}
+
 // Integration tests for DB live under `tests/` and require a live database.

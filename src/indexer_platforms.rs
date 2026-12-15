@@ -479,6 +479,7 @@ mod tests {
             allowed_clients_env: vec![],
             allowed_clients: vec![],
             myso_indexer_graphql_url: Some("http://indexer.test/graphql".into()),
+            myso_rpc_url: String::new(),
             indexer_platforms_page_limit: 200,
             require_redirect_uri_from_links: false,
             platform_status_allowlist: None,
